@@ -700,5 +700,89 @@ window.addEventListener("focus", () => {
   load().then(consumeRequests);
 });
 
+async function forceHardRefresh() {
+  const bar = $("pull-refresh-bar");
+  const txt = $("pull-refresh-text");
+  if (bar) {
+    bar.classList.remove("pulling");
+    bar.classList.add("ready");
+    bar.style.height = "44px";
+  }
+  if (txt) txt.textContent = "↻ Refreshing latest version...";
+  try {
+    if (typeof caches !== "undefined" && typeof caches.keys === "function") {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((k) => caches.delete(k)));
+    }
+  } catch {}
+  try {
+    const url = new URL(window.location.href);
+    url.searchParams.set("_r", String(Date.now()));
+    window.location.replace(url.toString());
+  } catch {
+    window.location.reload();
+  }
+}
+
+(function bindPullToHardRefresh() {
+  const bar = $("pull-refresh-bar");
+  const txt = $("pull-refresh-text");
+  $("btn-hard-refresh")?.addEventListener("click", () => { forceHardRefresh(); });
+  if (!bar) return;
+  let tracking = false, startY = 0, startX = 0, pullDy = 0;
+  const THRESHOLD = 105;
+
+  document.addEventListener("touchstart", (e) => {
+    if (e.touches.length !== 1 || window.scrollY > 2) { tracking = false; return; }
+    if (e.target?.closest?.("dialog[open], input, textarea, select")) { tracking = false; return; }
+    tracking = true;
+    startY = e.touches[0].clientY;
+    startX = e.touches[0].clientX;
+    pullDy = 0;
+  }, { passive: true });
+
+  document.addEventListener("touchmove", (e) => {
+    if (!tracking || e.touches.length !== 1) return;
+    if (window.scrollY > 2) {
+      tracking = false;
+      bar.classList.remove("pulling", "ready");
+      bar.style.height = "0px";
+      return;
+    }
+    const dy = e.touches[0].clientY - startY;
+    const dx = Math.abs(e.touches[0].clientX - startX);
+    if (dy <= 0 || dx > dy) {
+      pullDy = 0;
+      bar.classList.remove("pulling", "ready");
+      bar.style.height = "0px";
+      return;
+    }
+    pullDy = dy;
+    if (dy > 14) {
+      const h = Math.min(72, Math.round((dy - 14) * 0.55));
+      bar.classList.add("pulling");
+      bar.style.height = `${h}px`;
+      const isReady = dy >= THRESHOLD;
+      bar.classList.toggle("ready", isReady);
+      if (txt) txt.textContent = isReady ? "↻ Release to hard refresh" : "↓ Pull down to hard refresh";
+    }
+  }, { passive: true });
+
+  const finish = () => {
+    if (!tracking) return;
+    tracking = false;
+    bar.classList.remove("pulling");
+    if (pullDy >= THRESHOLD) {
+      forceHardRefresh();
+    } else {
+      bar.classList.remove("ready");
+      bar.style.height = "0px";
+    }
+    pullDy = 0;
+  };
+  document.addEventListener("touchend", finish, { passive: true });
+  document.addEventListener("touchcancel", finish, { passive: true });
+})();
+
 await load();
 await consumeRequests();

@@ -6,17 +6,21 @@
     <meta name="theme-color" content="#111827">
     <meta http-equiv="Cache-Control" content="no-store">
     <title>Uber Engine - Daily & Weekly Plan</title>
-    <link rel="stylesheet" href="css/styles.css?v=3.2.0">
-    <link rel="stylesheet" href="css/v2-blocks.css?v=3.2.0">
+    <link rel="stylesheet" href="css/styles.css?v=3.2.1">
+    <link rel="stylesheet" href="css/v2-blocks.css?v=3.2.1">
   </head>
   <body>
+    <div id="pull-refresh-bar" class="pull-refresh-bar" aria-live="polite"><span id="pull-refresh-text">&darr; Pull down to hard refresh</span></div>
     <main class="engine-shell">
       <header class="app-header">
         <div>
           <p class="eyebrow">UBER ENGINE</p>
           <h1>Daily &amp; Weekly Plan</h1>
         </div>
-        <div id="sync-status" class="sync-status" aria-live="polite">SYNCING</div>
+        <div class="header-right">
+          <button type="button" id="btn-hard-refresh" class="header-refresh-btn" title="Force hard refresh (bypass cache)" aria-label="Force hard refresh">&#8635;</button>
+          <div id="sync-status" class="sync-status" aria-live="polite">SYNCING</div>
+        </div>
       </header>
 
       <!-- Weekly Target Card -->
@@ -129,6 +133,6 @@
     </main>
 
     <div id="celebration" class="celebration" aria-live="assertive" aria-atomic="true"></div>
-    <script type="module" src="js/v2.js?v=3.1.0"></script>
+    <script type="module" src="js/v2.js?v=3.2.1"></script>
   </body>
 </html>
