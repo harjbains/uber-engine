@@ -16,6 +16,7 @@ const NAMES = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"];
 const $ = (id) => document.getElementById(id);
 
 let model = null;
+let activeWeekStart = monday();
 let selectedDate = localDateIso();
 let celebrationTimer = 0;
 
@@ -90,11 +91,23 @@ function writeCachedDays(week, days) {
   } catch {}
 }
 
+function isUuid(val) {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(val || ""));
+}
+
+function workDaysToBooleans(workDays) {
+  const set = new Set(Array.isArray(workDays) ? workDays.map(Number) : [0, 1, 2, 3, 4, 5, 6]);
+  return Array.from({ length: 7 }, (_, i) => set.has(i));
+}
+
 function normalisePlan(raw = {}) {
-  const source = raw.work_days || raw.workDays;
-  const workDays = Array.isArray(source)
-    ? [...new Set(source.map(Number).filter((d) => d >= 0 && d < 7))].sort()
-    : [0, 1, 2, 3, 4, 5, 6];
+  let workDays = [0, 1, 2, 3, 4, 5, 6];
+  if (Array.isArray(raw.working_days) && raw.working_days.length === 7 && typeof raw.working_days[0] === "boolean") {
+    workDays = raw.working_days.reduce((acc, on, idx) => (on ? [...acc, idx] : acc), []);
+  } else if (Array.isArray(raw.work_days || raw.workDays)) {
+    const source = raw.work_days || raw.workDays;
+    workDays = [...new Set(source.map(Number).filter((d) => d >= 0 && d < 7))].sort();
+  }
   return {
     target: Math.max(0, asNumber(raw.target) || DEFAULT_TARGET),
     workDays
@@ -135,9 +148,10 @@ function derive(plan, rows, weekStart) {
   const miles = total(rows, "business_miles");
   const remaining = Math.max(0, plan.target - earned);
 
+  const isCurrentWeek = todayIndex >= 0;
   const baseline = allocate(plan.target, plan.workDays);
-  const openDays = plan.workDays.filter((index) => index >= todayIndex);
-  const current = allocate(remaining, openDays);
+  const openDays = isCurrentWeek ? plan.workDays.filter((index) => index >= todayIndex) : plan.workDays;
+  const current = isCurrentWeek ? allocate(remaining, openDays) : baseline;
 
   const days = dates.map((date, index) => {
     const entries = dailyRows(rows, date);
@@ -162,7 +176,7 @@ function derive(plan, rows, weekStart) {
       isToday: date === todayIso,
       actual: total(entries, "gross"),
       miles: total(entries, "business_miles"),
-      target: index < todayIndex ? baseline[index] : current[index]
+      target: !isCurrentWeek || index < todayIndex ? baseline[index] : current[index]
     };
   });
 
@@ -190,9 +204,69 @@ function derive(plan, rows, weekStart) {
   };
 }
 
-async function load() {
+let didFlushOtherWeeks = false;
+
+async function flushAllPendingLocalRows(skipWeekStart) {
+  if (didFlushOtherWeeks) return;
+  didFlushOtherWeeks = true;
+  try {
+    const keys = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith("uberEngine.v2.weekDays.")) keys.push(k);
+    }
+    for (const k of keys) {
+      const wk = k.slice("uberEngine.v2.weekDays.".length);
+      if (wk === skipWeekStart) continue;
+      const arr = JSON.parse(localStorage.getItem(k) || "[]");
+      if (!Array.isArray(arr) || !arr.length) continue;
+      const pending = arr.filter((r) => r && !isUuid(r.id) && (asNumber(r.gross) > 0 || asNumber(r.business_miles) > 0));
+      if (!pending.length) continue;
+
+      const dates = pending.map((r) => r.date).filter(Boolean).sort();
+      if (!dates.length) continue;
+      const cloudRes = await supabaseClient
+        .from(DAYS)
+        .select("id,date,gross,business_miles")
+        .gte("date", dates[0])
+        .lte("date", dates[dates.length - 1]);
+      if (cloudRes.error || !Array.isArray(cloudRes.data)) continue;
+
+      const cloudRows = cloudRes.data;
+      let changed = false;
+      const nextArr = [...arr];
+      for (let i = 0; i < nextArr.length; i++) {
+        const localRow = nextArr[i];
+        if (!localRow || isUuid(localRow.id)) continue;
+        if (asNumber(localRow.gross) <= 0 && asNumber(localRow.business_miles) <= 0) continue;
+        const match = cloudRows.find((cr) => cr.date === localRow.date && Math.abs(asNumber(cr.gross) - asNumber(localRow.gross)) < 0.01 && Math.abs(asNumber(cr.business_miles) - asNumber(localRow.business_miles)) < 0.1);
+        if (match) {
+          nextArr[i] = match;
+          changed = true;
+        } else {
+          const ins = await supabaseClient
+            .from(DAYS)
+            .insert([{ date: localRow.date, gross: asNumber(localRow.gross), business_miles: asNumber(localRow.business_miles), trips: 0, hours_worked: 0 }])
+            .select("id,date,gross,business_miles")
+            .single();
+          if (ins.data) {
+            nextArr[i] = ins.data;
+            cloudRows.push(ins.data);
+            changed = true;
+          }
+        }
+      }
+      if (changed) writeCachedDays(wk, nextArr);
+    }
+  } catch (err) {
+    console.warn("Background local-row flush skipped:", err);
+  }
+}
+
+async function load(weekDate = activeWeekStart) {
   setStatus("SYNCING");
-  const start = monday();
+  const start = monday(weekDate);
+  activeWeekStart = start;
   const weekStart = localDateIso(start);
   const weekEnd = localDateIso(addDays(start, 6));
 
@@ -207,7 +281,7 @@ async function load() {
     const [planResult, daysResult] = await Promise.all([
       supabaseClient
         .from(WEEKLY_TARGETS)
-        .select("week_start,target,work_days")
+        .select("week_start,target,working_days")
         .eq("week_start", weekStart)
         .maybeSingle(),
       supabaseClient
@@ -221,11 +295,25 @@ async function load() {
       plan = normalisePlan(planResult.data);
       writeCachedPlan(weekStart, plan);
     }
-    if (daysResult.data) {
+    if (!daysResult.error && Array.isArray(daysResult.data)) {
       rows = daysResult.data;
+      // Flush any unsynced local_ cached rows from earlier offline edits up to Supabase
+      const pendingLocal = cachedDays.filter((r) => r && !isUuid(r.id) && (asNumber(r.gross) > 0 || asNumber(r.business_miles) > 0));
+      for (const localRow of pendingLocal) {
+        const alreadyInCloud = rows.some((cr) => cr.date === localRow.date && Math.abs(asNumber(cr.gross) - asNumber(localRow.gross)) < 0.01 && Math.abs(asNumber(cr.business_miles) - asNumber(localRow.business_miles)) < 0.1);
+        if (!alreadyInCloud) {
+          const ins = await supabaseClient
+            .from(DAYS)
+            .insert([{ date: localRow.date, gross: asNumber(localRow.gross), business_miles: asNumber(localRow.business_miles), trips: 0, hours_worked: 0 }])
+            .select("id,date,gross,business_miles")
+            .single();
+          if (ins.data) rows.push(ins.data);
+        }
+      }
       writeCachedDays(weekStart, rows);
+      flushAllPendingLocalRows(weekStart);
     }
-    if (planResult.error || daysResult.error) {
+    if (daysResult.error) {
       isOffline = true;
     }
   } catch (err) {
@@ -234,6 +322,7 @@ async function load() {
   }
 
   model = derive(plan, rows, start);
+  selectedDate = model.selectedDay.date;
   render();
   publish();
   setStatus(isOffline ? "OFFLINE CACHE" : "SYNCED", isOffline ? "error" : "ready");
@@ -256,7 +345,7 @@ async function persistPlan(nextPlan) {
         {
           week_start: week,
           target: plan.target,
-          work_days: plan.workDays,
+          working_days: workDaysToBooleans(plan.workDays),
           updated_at: new Date().toISOString()
         },
         { onConflict: "week_start" }
@@ -325,7 +414,7 @@ export async function saveDayFigures(date, grossValue, milesValue) {
 
   // Persist to Supabase
   try {
-    if (entries.length > 0) {
+    if (entries.length > 0 && isUuid(targetRowId)) {
       const firstGross = Math.max(0, gross - total(entries.slice(1), "gross"));
       const firstMiles = Math.max(
         0,
@@ -337,9 +426,11 @@ export async function saveDayFigures(date, grossValue, milesValue) {
         .eq("id", targetRowId);
       if (error) throw error;
     } else {
+      const insertGross = entries.length > 0 ? Math.max(0, gross - total(entries.slice(1), "gross")) : gross;
+      const insertMiles = entries.length > 0 ? Math.max(0, miles - total(entries.slice(1), "business_miles")) : miles;
       const { data, error } = await supabaseClient
         .from(DAYS)
-        .insert([{ date, gross, business_miles: miles }])
+        .insert([{ date, gross: insertGross, business_miles: insertMiles, trips: 0, hours_worked: 0 }])
         .select("id,date,gross,business_miles")
         .single();
       if (error) throw error;
@@ -384,6 +475,20 @@ function render() {
   if (!model) return;
   const { plan, days, earned, remaining, miles, selectedDay } = model;
   const todayIso = localDateIso();
+
+  // Week Pager Label & Return to Current Week button
+  const currentWeekIso = localDateIso(monday());
+  const viewingWeekIso = localDateIso(model.weekStart);
+  const isCurrentWeek = viewingWeekIso === currentWeekIso;
+  const weekRangeEl = $("week-range-label");
+  if (weekRangeEl && days.length === 7) {
+    const endYear = addDays(model.weekStart, 6).getFullYear();
+    weekRangeEl.textContent = `${days[0].dateShort} – ${days[6].dateShort} ${endYear}${isCurrentWeek ? " (This Week)" : ""}`;
+  }
+  const btnThisWeek = $("btn-this-week");
+  if (btnThisWeek) {
+    btnThisWeek.style.display = isCurrentWeek ? "none" : "inline-block";
+  }
 
   // Weekly Target
   const weeklyTargetEl = $("weekly-target");
@@ -605,12 +710,35 @@ document.addEventListener("click", async (event) => {
     return;
   }
 
+  // 4b. Week Pager (Prev / Next / This Week)
+  if (event.target.closest("#btn-prev-week")) {
+    const prev = addDays(activeWeekStart, -7);
+    selectedDate = localDateIso(prev);
+    await load(prev);
+    return;
+  }
+  if (event.target.closest("#btn-next-week")) {
+    const next = addDays(activeWeekStart, 7);
+    selectedDate = localDateIso(next);
+    await load(next);
+    return;
+  }
+  if (event.target.closest("#btn-this-week")) {
+    selectedDate = localDateIso();
+    await load(monday());
+    return;
+  }
+
   // 5. Return to Today
   const returnTodayBtn = event.target.closest("#btn-return-today");
   if (returnTodayBtn) {
     selectedDate = localDateIso();
-    model = derive(model.plan, model.rows, model.weekStart);
-    render();
+    if (localDateIso(activeWeekStart) !== localDateIso(monday())) {
+      await load(monday());
+    } else {
+      model = derive(model.plan, model.rows, model.weekStart);
+      render();
+    }
     return;
   }
 

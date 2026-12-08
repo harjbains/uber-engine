@@ -6,8 +6,8 @@
     <meta name="theme-color" content="#111827">
     <meta http-equiv="Cache-Control" content="no-store">
     <title>Uber Engine - Daily & Weekly Plan</title>
-    <link rel="stylesheet" href="css/styles.css?v=3.2.1">
-    <link rel="stylesheet" href="css/v2-blocks.css?v=3.2.1">
+    <link rel="stylesheet" href="css/styles.css?v=3.3.0">
+    <link rel="stylesheet" href="css/v2-blocks.css?v=3.3.0">
   </head>
   <body>
     <div id="pull-refresh-bar" class="pull-refresh-bar" aria-live="polite"><span id="pull-refresh-text">&darr; Pull down to hard refresh</span></div>
@@ -22,6 +22,16 @@
           <div id="sync-status" class="sync-status" aria-live="polite">SYNCING</div>
         </div>
       </header>
+
+      <!-- Week Paging Bar -->
+      <nav class="week-pager" aria-label="Switch week">
+        <button type="button" id="btn-prev-week" class="week-pager-btn">&larr; Prev</button>
+        <div class="week-pager-center">
+          <strong id="week-range-label">This Week</strong>
+          <button type="button" id="btn-this-week" class="week-pager-today" style="display:none;">Back to This Week</button>
+        </div>
+        <button type="button" id="btn-next-week" class="week-pager-btn">Next &rarr;</button>
+      </nav>
 
       <!-- Weekly Target Card -->
       <section class="target-card" aria-labelledby="weekly-target-title">
@@ -133,6 +143,6 @@
     </main>
 
     <div id="celebration" class="celebration" aria-live="assertive" aria-atomic="true"></div>
-    <script type="module" src="js/v2.js?v=3.2.1"></script>
+    <script type="module" src="js/v2.js?v=3.3.0"></script>
   </body>
 </html>
