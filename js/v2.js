@@ -220,7 +220,7 @@ async function flushAllPendingLocalRows(skipWeekStart) {
       if (wk === skipWeekStart) continue;
       const arr = JSON.parse(localStorage.getItem(k) || "[]");
       if (!Array.isArray(arr) || !arr.length) continue;
-      const pending = arr.filter((r) => r && !isUuid(r.id) && (asNumber(r.gross) > 0 || asNumber(r.business_miles) > 0));
+      const pending = arr.filter((r) => r && !isUuid(r.id) && !String(r.id || "").startsWith("v3_") && (asNumber(r.gross) > 0 || asNumber(r.business_miles) > 0));
       if (!pending.length) continue;
 
       const dates = pending.map((r) => r.date).filter(Boolean).sort();
@@ -237,7 +237,7 @@ async function flushAllPendingLocalRows(skipWeekStart) {
       const nextArr = [...arr];
       for (let i = 0; i < nextArr.length; i++) {
         const localRow = nextArr[i];
-        if (!localRow || isUuid(localRow.id)) continue;
+        if (!localRow || isUuid(localRow.id) || String(localRow.id || "").startsWith("v3_")) continue;
         if (asNumber(localRow.gross) <= 0 && asNumber(localRow.business_miles) <= 0) continue;
         const match = cloudRows.find((cr) => cr.date === localRow.date && Math.abs(asNumber(cr.gross) - asNumber(localRow.gross)) < 0.01 && Math.abs(asNumber(cr.business_miles) - asNumber(localRow.business_miles)) < 0.1);
         if (match) {
@@ -278,12 +278,17 @@ async function load(weekDate = activeWeekStart) {
   let isOffline = false;
 
   try {
-    const [planResult, daysResult] = await Promise.all([
+    const [planResult, v3DaysResult, daysResult] = await Promise.all([
       supabaseClient
         .from(WEEKLY_TARGETS)
         .select("week_start,target,working_days")
         .eq("week_start", weekStart)
         .maybeSingle(),
+      supabaseClient
+        .from("uber_day_records")
+        .select("date,gross_earnings,business_miles")
+        .gte("date", weekStart)
+        .lte("date", weekEnd),
       supabaseClient
         .from(DAYS)
         .select("id,date,gross,business_miles")
@@ -295,10 +300,22 @@ async function load(weekDate = activeWeekStart) {
       plan = normalisePlan(planResult.data);
       writeCachedPlan(weekStart, plan);
     }
+    const v3Rows = !v3DaysResult.error && Array.isArray(v3DaysResult.data)
+      ? v3DaysResult.data.map((r) => ({
+          id: `v3_${r.date}`,
+          date: r.date,
+          gross: asNumber(r.gross_earnings),
+          business_miles: asNumber(r.business_miles),
+          source: "v3"
+        }))
+      : [];
+    const v3Dates = new Set(v3Rows.map((r) => r.date));
+
     if (!daysResult.error && Array.isArray(daysResult.data)) {
-      rows = daysResult.data;
+      const legacyOnly = daysResult.data.filter((r) => !v3Dates.has(r.date));
+      rows = [...v3Rows, ...legacyOnly];
       // Flush any unsynced local_ cached rows from earlier offline edits up to Supabase
-      const pendingLocal = cachedDays.filter((r) => r && !isUuid(r.id) && (asNumber(r.gross) > 0 || asNumber(r.business_miles) > 0));
+      const pendingLocal = cachedDays.filter((r) => r && !isUuid(r.id) && !String(r.id || "").startsWith("v3_") && !v3Dates.has(r.date) && (asNumber(r.gross) > 0 || asNumber(r.business_miles) > 0));
       for (const localRow of pendingLocal) {
         const alreadyInCloud = rows.some((cr) => cr.date === localRow.date && Math.abs(asNumber(cr.gross) - asNumber(localRow.gross)) < 0.01 && Math.abs(asNumber(cr.business_miles) - asNumber(localRow.business_miles)) < 0.1);
         if (!alreadyInCloud) {
@@ -312,8 +329,11 @@ async function load(weekDate = activeWeekStart) {
       }
       writeCachedDays(weekStart, rows);
       flushAllPendingLocalRows(weekStart);
+    } else if (v3Rows.length > 0) {
+      rows = v3Rows;
+      writeCachedDays(weekStart, rows);
     }
-    if (daysResult.error) {
+    if (daysResult.error && v3DaysResult.error) {
       isOffline = true;
     }
   } catch (err) {
@@ -412,8 +432,26 @@ export async function saveDayFigures(date, grossValue, milesValue) {
     celebrate("WEEKLY TARGET ACHIEVED! 🎉");
   }
 
-  // Persist to Supabase
+  // Persist to Supabase (V3 uber_day_records when signed in, plus legacy days)
   try {
+    const sessRes = await supabaseClient.auth.getSession().catch(() => ({ data: { session: null } }));
+    if (sessRes?.data?.session) {
+      const g2 = Math.round(gross * 100) / 100;
+      const m1 = Math.round(miles * 10) / 10;
+      const rpcRes = await supabaseClient.rpc("upsert_uber_day_record", {
+        p_date: date,
+        p_gross_earnings: g2,
+        p_business_miles: m1,
+        p_trips: 0,
+        p_status: "completed"
+      });
+      if (!rpcRes.error) {
+        model.rows = model.rows.map((r) => (r.id === targetRowId ? { id: `v3_${date}`, date, gross: g2, business_miles: m1, source: "v3" } : r));
+        writeCachedDays(weekStartStr, model.rows);
+        setStatus("SYNCED", "ready");
+        return;
+      }
+    }
     if (entries.length > 0 && isUuid(targetRowId)) {
       const firstGross = Math.max(0, gross - total(entries.slice(1), "gross"));
       const firstMiles = Math.max(
